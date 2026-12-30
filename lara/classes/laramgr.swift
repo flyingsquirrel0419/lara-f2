@@ -133,6 +133,7 @@ final class laramgr: ObservableObject {
     var sceneIsActive = false
     var wasDsReadyBeforeLifecycle = false
     var wasRcReadyBeforeLifecycle = false
+    private var fastResumeRetryCount = 0
     private var vfsOpSeq = 0
     private var sbxOpSeq = 0
     var pendingTeardownReason: String?
@@ -581,18 +582,13 @@ final class laramgr: ObservableObject {
             yt?.destroy()
             // Restore the kernel socket queue and close the carrier fds so an
             // app-switcher SIGKILL cannot tear down a socket pointing at our
-            // user-page fake mbuf (#94). On MTE hardware the ANE backend is
-            // released after carrier setup, so a closed carrier could not be
-            // recreated on foreground; keep it active there.
-            if ds_mte_carrier_only() != 0 || ds_terminus_runtime_ready() != 0 {
-                // Keep the carrier active across background for Terminus runtime
-                // targets so foreground resume is instant and RemoteCall can be
-                // rebuilt over the existing carrier without a 35s bulk socket
-                // setup. Overlays/RemoteCall are still destroyed above.
-                print("[lifecycle] suspendForBackground: Terminus/MTE runtime active; keeping socket carrier active for fast resume")
-            } else {
-                ds_suspend_carrier()
-            }
+            // user-page fake mbuf (#94). The v1.1.0 Terminus retain regressed
+            // #94: an ACTIVE carrier is never exit-safe (sb_cc=8 + fake-mbuf
+            // queue at SIGKILL panics in sbflush/uipc_socket2.c). The proven
+            // datagram restore in krw_socket_close is the only exit-safe
+            // close path, so every mode — including MTE carrier-only, whose
+            // carrier is restored on foreground resume — must suspend here.
+            ds_suspend_carrier()
             print("[lifecycle] suspendForBackground cleanup done (carrier suspended)")
             fflush(stdout)
             DispatchQueue.main.async {
@@ -739,6 +735,7 @@ final class laramgr: ObservableObject {
                 print(String(format: "[lifecycle] fast resume carrier=%d hadRc=%d resume_ms=%.1f", rr, wasRcReadyBeforeLifecycle ? 1 : 0, ms))
                 fflush(stdout)
                 if rr == 0 {
+                    fastResumeRetryCount = 0
                     if wasRcReadyBeforeLifecycle {
                         wasRcReadyBeforeLifecycle = false
                         if ds_hw_mte_enabled() != 0 {
@@ -751,6 +748,20 @@ final class laramgr: ObservableObject {
                         logmsg("lifecycle foreground: fast resume ok; exploit preserved")
                     }
                 } else {
+                    // Bounded retry: a failed resume (e.g. MTE carrier-only
+                    // close could not restore the queue and setup cannot
+                    // rebuild without the ANE backend) must not retry forever;
+                    // fall back to a full re-init after a few attempts.
+                    fastResumeRetryCount += 1
+                    if fastResumeRetryCount >= 3 {
+                        fastResumeRetryCount = 0
+                        rcLastError = "Background resume failed (\(rr)); reinitializing."
+                        logmsg("lifecycle foreground: fast resume failed (\(rr)) 3x; falling back to full reinit")
+                        dsready = false
+                        wasDsReadyBeforeLifecycle = true
+                        maybeReinitAfterLifecycle()
+                        return
+                    }
                     rcLastError = "Background resume failed (\(rr)); retrying."
                     logmsg("lifecycle foreground: fast resume failed (\(rr)); scheduling retry")
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
